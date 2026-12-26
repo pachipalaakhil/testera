@@ -1,6 +1,8 @@
 import http from 'k6/http';
+import exec from 'k6/execution';
 import { check, fail, sleep } from 'k6';
 import { SharedArray } from 'k6/data';
+import { Trend } from 'k6/metrics';
 
 // Run only against an explicitly approved Testera load-test target.
 const BASE_URL = (__ENV.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -11,6 +13,14 @@ const RUN_ID = __ENV.RUN_ID || '';
 const TARGET_ENV = (__ENV.TARGET_ENV || '').toLowerCase();
 const VUS = Number(__ENV.VUS || 1);
 const MAX_DURATION = __ENV.MAX_DURATION || '5m';
+const START_STAGGER_SECONDS = Number(__ENV.START_STAGGER_SECONDS || 0);
+const operationDurations = {
+  login: new Trend('operation_login_ms', true),
+  get_exam: new Trend('operation_get_exam_ms', true),
+  start_exam_attempt: new Trend('operation_start_attempt_ms', true),
+  save_answer: new Trend('operation_save_answer_ms', true),
+  submit_attempt: new Trend('operation_submit_attempt_ms', true),
+};
 
 if (!BASE_URL || !API_KEY || !EXAM_SLUG || !USER_FILE) {
   throw new Error('Set SUPABASE_URL, SUPABASE_ANON_KEY, EXAM_SLUG, and USER_FILE.');
@@ -23,6 +33,9 @@ if (!['staging', 'production'].includes(TARGET_ENV)) {
 }
 if (!Number.isInteger(VUS) || VUS < 1 || VUS > 500) {
   throw new Error('VUS must be an integer from 1 to 500.');
+}
+if (!Number.isFinite(START_STAGGER_SECONDS) || START_STAGGER_SECONDS < 0 || START_STAGGER_SECONDS > 60) {
+  throw new Error('START_STAGGER_SECONDS must be between 0 and 60.');
 }
 if ((TARGET_ENV === 'production' || new URL(BASE_URL).hostname === 'app.testera.in') && __ENV.ALLOW_PRODUCTION !== 'YES') {
   throw new Error('Production target requires ALLOW_PRODUCTION=YES.');
@@ -83,11 +96,13 @@ export const options = {
 
 const headers = { 'Content-Type': 'application/json', apikey: API_KEY };
 function rpc(name, payload, token) {
-  return http.post(`${BASE_URL}/rest/v1/rpc/${name}`, JSON.stringify(payload), {
+  const response = http.post(`${BASE_URL}/rest/v1/rpc/${name}`, JSON.stringify(payload), {
     headers: { ...headers, Authorization: `Bearer ${token}` },
     tags: { operation: name },
     timeout: '30s',
   });
+  operationDurations[name].add(response.timings.duration);
+  return response;
 }
 function responseObject(response) {
   try {
@@ -95,27 +110,37 @@ function responseObject(response) {
     return Array.isArray(body) ? body[0] : body;
   } catch (_) { return null; }
 }
+function safeErrorDescription(response) {
+  const body = responseObject(response);
+  if (!body || typeof body !== 'object') return '';
+  const code = typeof body.code === 'string' ? body.code.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) : '';
+  const message = typeof body.message === 'string' ? body.message.replace(/[\r\n\t]+/g, ' ').slice(0, 180) : '';
+  return [code, message].filter(Boolean).join(': ');
+}
 function requireOK(response, label) {
   if (!check(response, { [label]: r => r.status === 200 })) {
-    // Avoid printing response bodies, which may contain personal data or tokens.
-    console.error(`${label} failed: HTTP ${response.status}`);
-    fail(`${label} failed`);
+    // Abort on the first failure. Log only a bounded error code/message, never a full body or credentials.
+    const detail = safeErrorDescription(response);
+    exec.test.abort(`${label} failed: HTTP ${response.status}${detail ? ` (${detail})` : ''}`);
   }
 }
 
 export default function () {
   const user = users[__VU - 1];
   if (!user) fail(`No test account assigned to VU ${__VU}`);
+  if (START_STAGGER_SECONDS > 0) sleep((__VU - 1) * START_STAGGER_SECONDS);
 
   const login = http.post(`${BASE_URL}/auth/v1/token?grant_type=password`, JSON.stringify({
     email: user.email, password: user.password,
   }), { headers, tags: { operation: 'login' }, timeout: '30s' });
+  operationDurations.login.add(login.timings.duration);
   requireOK(login, 'login succeeds');
   const token = login.json('access_token');
-  if (!token) fail('Login response has no access token');
+  if (!token) exec.test.abort('Login response has no access token');
 
   const exam = rpc('get_exam', { p_slug: EXAM_SLUG }, token);
   requireOK(exam, 'exam retrieval succeeds');
+  if (exam.json('questions') !== 10) exec.test.abort('Exam preflight expected exactly 10 questions');
 
   // The 12-digit UUID tail is unique per RUN_ID and VU; choose a fresh RUN_ID on every run.
   const idempotencyKey = `00000000-0000-4000-8000-${RUN_ID}${String(__VU).padStart(6, '0')}`;
@@ -123,9 +148,9 @@ export default function () {
   requireOK(start, 'attempt starts');
   const startBody = responseObject(start);
   const attemptId = startBody && (startBody.id || startBody.attempt_id);
-  if (!attemptId) fail('Start response has no attempt id');
+  if (!attemptId) exec.test.abort('Start response has no attempt id');
 
-  // Confirm the dedicated exam has at least 10 questions at positions 0-9 and accepts A-D.
+  // The preflight above confirms the dedicated test exam has ten questions.
   for (let position = 0; position < 10; position++) {
     const save = rpc('save_answer', {
       p_attempt: attemptId,
@@ -143,8 +168,9 @@ export default function () {
 }
 
 export function handleSummary(data) {
+  const summaryPath = `reports/k6-${RUN_ID}-summary.json`;
   return {
-    'reports/k6-500-workflow-summary.json': JSON.stringify(data, null, 2),
-    stdout: `k6 summary written to reports/k6-500-workflow-summary.json\n`,
+    [summaryPath]: JSON.stringify(data, null, 2),
+    stdout: `k6 summary written to ${summaryPath}\n`,
   };
 }

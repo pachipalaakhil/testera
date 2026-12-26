@@ -1,0 +1,14 @@
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+
+# Local k6 credentials and run configuration
+tests/k6/.env.local
+tests/k6/.env.provision.local
+tests/k6/fixtures/
+tests/k6/reports/

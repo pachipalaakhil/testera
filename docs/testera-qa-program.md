@@ -336,12 +336,37 @@ An updated, workspace-local candidate script is at [tests/k6/testera-500-exam-wo
 
 ### Run gate
 
-Do not execute the all-at-once run against `app.testera.in` yet. Owner approval was indicated, but numeric stop thresholds and incident contact have not been recorded; the exact production test window, API-key handling, test exam, account eligibility, and post-run reconciliation access also need confirmation. Start with a small smoke cohort after these are set, then ramp according to the approved profile. Keep the existing script files unchanged until the corrected version is reviewed.
+The staged execution plan is a 10-account production pilot on 2026-12-21 from 10:00 to 10:30 IST, limited to a low-volume smoke/concurrency run. Any increase to 500 users is a separate phase and requires explicit approval after the 10-user results are reviewed; do not automatically ramp from 10 to 500.
+
+The operator requested the pilot immediately, replacing the scheduled window. Run `604821` started 10 VUs against the named production exam, made 21 HTTP requests, and aborted on the first HTTP 400 from `start_exam_attempt`. Reconciliation found nine `in_progress` attempts and no answer saves or submissions ran. The exam has `auto_submit=true`; all nine deadlines are about 2026-12-20 13:16:38 UTC (18:46:38 IST). Preserve these rows for reconciliation; cleanup is not part of the approved run. Notify the service owner to decide how to handle the incomplete attempts before auto-submit. Do not retry this cohort until the 400 cause and attempt state are reconciled.
+
+The user approved qualitative stop conditions: stop on any HTTP 429, unexpected 5xx or timeout, sustained increase in failures, service-owner request, infrastructure alert, or inconsistent attempts/answers/credits/payments. Numeric latency, error-rate, CPU, memory, and database-connection limits remain unapproved. The selected exam is live, public, free, has a one-attempt limit, and has one section configured for 10 questions. The `exam_questions` pool is empty, so question selection is expected to come from the section configuration and must be verified by a controlled run before claiming answer/score correctness.
+
+The supplied local account-setup folder contains a ten-account CSV (`new-users.csv`) and k6 v2.4.0. A no-traffic `k6 inspect` completed with `VUS=10` and confirmed the script can parse the supplied fixture. CSV credentials were inadvertently included in a tool response during inspection; the user acknowledged this and instructed us to proceed with the supplied CSV. Keep credentials out of further output. The user entered the Supabase Project URL and anon key in the ignored local config. The production run was attempted and aborted on HTTP 400; see run record below. Do not use a privileged Supabase key in the k6 script or share credentials in chat.
+
+### k6 project structure
+
+This is an API workflow load test, so Page Object Model (POM) is not a good fit. Keep the k6 project organized by test flow and shared API behavior:
+
+| Path | Responsibility |
+|---|---|
+| `tests/k6/testera-500-exam-workflow.js` | k6 entry point, scenario, thresholds, and workflow orchestration. |
+| `tests/k6/run.ps1` | Loads local-only configuration and enforces the approved 10-VU production scope. |
+| `tests/k6/run-500.ps1` | Separate 500-VU runner; uses the prepared cohort and a 0.2-second VU start stagger. It is gated on explicit traffic-profile/stop-limit approval. |
+| `tests/k6/.env.local` | Operator secrets and run settings; ignored by Git. |
+| `tests/k6/.env.local.example` | Safe configuration template. |
+| `tests/k6/reports/` | Local run summaries; ignored by Git. |
+
+For future growth, extract reusable API calls into `lib/`, business journeys into `flows/`, fixture handling into `data/`, and assertions into `checks/`. Keep separate entry points per scenario (login, exam workflow, results) so one run measures one journey at a time. Do not introduce POM for these HTTP/RPC flows.
 
 ### Result record
 
 | Case | Status | Notes |
 |---|---|---|
-| Login burst, 500 students | Blocked | `auth_test.js` supports up to 500 but defaults to 10 and staggers users; no run performed. |
-| Contest/exam start + answer save + submit, 500 students | Blocked | Candidate script added; RPC behavior, stop limits, account/exam readiness, and end-state reconciliation need confirmation; no run performed. |
-| Synthetic-account provisioning | Reviewed / not run | Account creation scripts have side effects; no accounts created in this review. |
+| Login burst, 10 synthetic students | Pass at HTTP level | Run `817263`: ten login requests passed; part of a full workflow run. |
+| Exam start + answer save + submit, 10 synthetic students | Pass at workflow/data-count level | Run `817263`: 10 iterations completed; 140 HTTP requests, 150/150 checks passed, zero request failures, p95 1.614s and p99 1.619s. SQL reconciliation confirmed 10 submitted attempts and 100 saved answers; score correctness not independently checked. |
+| Prior exam start failure, 10 synthetic students | Failed; follow-up recorded | Run `604821`: first observed start RPC returned HTTP 400; nine attempts started and later auto-submitted. No answer saves/submissions. See `reports/k6-run-604821.md`. |
+| 500-user workflow | Stopped; partial attempts reconciled | Run `512821`: aborted on HTTP 429; database found 56 attempts (30 submitted, 26 in progress) and 395 saved answers. The 26 active attempts are due to auto-submit around 19:49 IST; recheck after deadline. |
+| 500-user login-only run | Pass at HTTP level; exploratory | Run `512823`: 500 unique logins at one per second; 500 checks passed, zero failed requests, p95 352 ms, p99 575 ms. No exam attempts created. |
+| 500-user retry preparation | Blocked on rate-limit review | Run `512821` used 56 accounts before a login 429; 444 remain unused. Replacement cohort `512822` has 56 accounts and is retained; no traffic sent. Confirm an approved Auth start rate before retry. |
+| Synthetic-account provisioning and cleanup | Cleanup blocked | Ten accounts created for run `817263`; delete request returned HTTP 500 and read-only verification found all ten still present. Credentials remain in an ignored local fixture. |
